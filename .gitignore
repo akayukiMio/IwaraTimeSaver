@@ -1,4 +1,4 @@
-﻿# 凭据与状态（绝不入库）
+# 凭据与状态（绝不入库）
 config.local.json
 state/
 logs/
@@ -15,3 +15,5 @@ desktop.ini
 *.tmp
 *.part
 *.prog
+*.bak
+*.bak-*

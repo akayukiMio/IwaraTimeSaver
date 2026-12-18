@@ -82,6 +82,20 @@ export class Browser {
     await b._connect(opts.startUrl || 'https://www.iwara.tv/');
     // 刚建就藏：任务栏按钮一出来就清掉（hide 是异步不阻塞）
     try { await b.hideTaskbar(); } catch { /* 已经藏了或窗口类不对也算 OK */ }
+
+    // ⚠️ 接管来的旧实例要验一次网络：上个面板是 detached 起的 Edge，关面板不会杀它，
+    // 它很可能停在「进程活着但页面 fetch 全挂」的病态里（坑 22）。不验证就接管的话，
+    // 每次开面板都要先干等一条 CDP 超时，表现就是「点了重新登录半天没反应」。
+    if (reused && !opts._retried) {
+      let state = 'ok';
+      try { state = await b._probe(); } catch { state = 'ok'; }
+      if (state === 'dead') {
+        console.warn('[browser] 接管的旧实例页面网络已死，杀掉重开');
+        try { await Browser.killInstance(port); } catch { /* 忽略 */ }
+        await sleep(1200);
+        return Browser.start({ ...opts, _retried: true });
+      }
+    }
     return b;
   }
 
@@ -172,13 +186,16 @@ export class Browser {
     });
   }
 
-  async evalJs(expression, { awaitPromise = true, timeoutMs = 90000 } = {}) {
+  async evalJs(expression, { awaitPromise = true, timeoutMs = 90000, retry = true } = {}) {
     let r;
     try {
       r = await this._send('Runtime.evaluate', { expression, awaitPromise, returnByValue: true }, timeoutMs);
     } catch (e) {
-      // 页面里可能有 alert/confirm 阻塞了 JS：先关掉弹窗再重试一次
+      // 页面里可能有 alert/confirm 阻塞了 JS：先关掉弹窗
       try { await this._send('Page.handleJavaScriptDialog', { accept: true }, 3000); } catch { /* 没有弹窗 */ }
+      // retry=false 的调用方（apiFetch / _probe）要的是快速失败：
+      // 重试一次等于把超时翻倍（实测把 30s 拖成 70s），而页面网络已死时重试也救不回来（坑 22）
+      if (!retry) throw e;
       r = await this._send('Runtime.evaluate', { expression, awaitPromise, returnByValue: true }, timeoutMs);
     }
     if (r.exceptionDetails) throw new Error('页面内异常: ' + (r.exceptionDetails.exception?.description || r.exceptionDetails.text));
@@ -200,8 +217,11 @@ export class Browser {
   /** 在页面里发 API 请求：自动补 X-Version / X-Site / Authorization；返回 {status, json, text}
    *  _probe() 活体检测：WebSocket/CDP 断了就自动重开 */
   async apiFetch(method, urlOrPath, { body, token, timeoutMs = 30000 } = {}) {
-    // 每次调前探一下 CDP（API 请求间隔大，探针开销可忽略）
-    if (await this._probe()) {
+    // 调前探一次（三态）：CDP/JS 断了 → 软重连换 WS；
+    // JS 活着但页面 fetch 挂死 → 软重连没用（坑 22），直接抛给上层杀进程树重开。
+    const ch = await this._probe();
+    if (ch === 'dead') throw new Error('页面网络无响应（fetch 挂起），需重启浏览器通道');
+    if (ch === 'reconnect') {
       await this._connect('about:blank');
       try { await this.hideTaskbar(); } catch { /* 已经藏了就不管 */ }
       console.log('[browser] 通道重开了');
@@ -225,7 +245,15 @@ export class Browser {
       } catch (e) { return JSON.stringify({ status: 0, text: '', error: (e && e.name === 'AbortError') ? ('timeout>' + o.tmo + 'ms') : String(e) }); }
       finally { clearTimeout(timer); }
     })()`;
-    const raw = await this.evalJs(expr, { timeoutMs: timeoutMs + 5000 });
+    let raw;
+    try {
+      // retry:false：页面网络挂了的话第二次一样是干等，只会把 apiFetchTimeoutMs 再翻一倍
+      raw = await this.evalJs(expr, { timeoutMs: timeoutMs + 2000, retry: false });
+    } catch (e) {
+      this._netOkAt = 0;   // 通道可疑，下次探针强制重验
+      return { status: 0, text: '', error: `页面 fetch 无响应（${e.message}）`, json: null };
+    }
+    this._netOkAt = Date.now();   // 这一跳成功了，10 秒内不再为探针多跑一次网络请求
     const out = JSON.parse(raw || '{"status":0,"text":""}');
     try { out.json = JSON.parse(out.text); } catch { out.json = null; }
     return out;
@@ -330,18 +358,40 @@ export class Browser {
     } catch { /* 忽略 */ }
   }
 
-  /** 活体探测：CDP WebSocket/JSON 全部超时就说明断了，返回 true。
-   *  必须整体有界（默认 5 秒）：以前 evalJs 走 90 秒超时，页面一卡就让“解析中”挂两分钟。 */
+  /** 活体探测：三态，必须整体有界（默认 5 秒）——
+   *    'ok'        CDP 与页面网络都活着
+   *    'reconnect' CDP/WS 断了但浏览器进程还在 → 软重连换条 WS 即可
+   *    'dead'      JS 秒回、页面里任何 fetch 都挂死 → 软重连没用，只能杀进程树重开（坑 22）
+   *  注意：evalJs 已经解包，返回的是原始值（1+1 直接得 2），不是 {result:{value:2}}。
+   *  以前 evalJs 走 90 秒超时，页面一卡就让“解析中”挂两分钟。 */
   async _probe(maxMs = 5000) {
-    const race = (async () => {
-      const a = fetch(`http://127.0.0.1:${this.port}/json/version`, { signal: AbortSignal.timeout(maxMs) }).catch(() => null);
-      // 注意：evalJs 已经解包，返回的是原始值（1+1 直接得 2），不是 {result:{value:2}}
-      const b = this.evalJs('1+1', { awaitPromise: false, timeoutMs: maxMs }).catch(() => null);
-      const [ra, rb] = await Promise.all([a, b]);
-      return !(ra && rb === 2);
+    const syncOk = await (async () => {
+      const race = (async () => {
+        const a = fetch(`http://127.0.0.1:${this.port}/json/version`, { signal: AbortSignal.timeout(maxMs) }).catch(() => null);
+        const b = this.evalJs('1+1', { awaitPromise: false, timeoutMs: maxMs, retry: false }).catch(() => null);
+        const [ra, rb] = await Promise.all([a, b]);
+        return !!(ra && rb === 2);
+      })();
+      const timeout = new Promise((r) => setTimeout(() => r(false), maxMs + 500));
+      try { return await Promise.race([race, timeout]); } catch { return false; }
     })();
-    const timeout = new Promise((r) => setTimeout(() => r(true), maxMs + 500));
-    try { return await Promise.race([race, timeout]); } catch { return true; }
+    if (!syncOk) return 'reconnect';
+
+    // 同步 JS 正常 ≠ 网络正常：隐藏窗口的标签页会进入「1+1 秒回、但任何 fetch 都挂起」的状态
+    // （实测，连 example.com 都挂，而同机 .NET 走同一代理秒回）。所以探针要有一次真网络请求。
+    // 真网络探针 10 秒内只跑一次（成功过就缓存），不给正常路径加负担。
+    if (this._netOkAt && Date.now() - this._netOkAt < 10000) return 'ok';
+    const net = await (async () => {
+      const race = this.evalJs(
+        `fetch('https://api.iwara.tv/', { cache: 'no-store', signal: AbortSignal.timeout(2500) }).then(() => 1).catch(() => 1)`,
+        { timeoutMs: 3500, retry: false },
+      ).catch(() => null);
+      const timeout = new Promise((r) => setTimeout(() => r(null), 4500));
+      try { return await Promise.race([race, timeout]); } catch { return null; }
+    })();
+    if (net === 1) { this._netOkAt = Date.now(); return 'ok'; }
+    this._netOkAt = 0;
+    return 'dead';
   }
 
   async stop() {

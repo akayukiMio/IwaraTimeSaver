@@ -46,6 +46,7 @@ function compressText(c) {
     case 'pending': return '待交付压缩器';
     case 'queued': return c.position ? `待压缩（队列 #${c.position}）` : '待压缩';
     case 'compressing': return '压缩中';
+    case 'paused': return '压缩已暂停（去压缩器点继续）';
     case 'done': return c.action === 'moved' ? '原片已归档（没压动）' : `已压缩${c.saved ? `，省 ${MB(c.saved)} MB` : ''}`;
     case 'failed': return `压缩失败${c.note ? '：' + c.note : ''}`;
     case 'canceled': return '压缩已取消';

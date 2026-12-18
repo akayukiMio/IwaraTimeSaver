@@ -58,6 +58,7 @@ let browserStarting = null;
 let browserRestart = null;   // 单飞：并发失败只强制重启一次浏览器通道
 let token = null;
 let loginPromise = null;
+let apiBusy = 0;             // 正在飞的 API 调用数：空闲自检靠它判断「现在能不能动浏览器」
 let LISTEN_PORT = PORT;
 const listeners = new Set();
 const outbox = [];
@@ -82,7 +83,12 @@ function saveQueue() {
     size: t.size, status: t.status, liked: t.liked, percent: t.percent, done: t.done,
     speed: t.speed, addedAt: t.addedAt, error: t.error, tries: t.tries, compress: t.compress,
   }));
-  try { fs.writeFileSync(QUEUE, JSON.stringify(keep, null, 1), 'utf8'); } catch { /* 只影响重启后恢复 */ }
+  try {
+    // 原子替换：启动接管会强杀旧面板，写到一半被 kill 会留下半截 json → loadQueue 解析失败 → 整个队列丢失
+    const tmp = `${QUEUE}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(keep, null, 1), 'utf8');
+    fs.renameSync(tmp, QUEUE);
+  } catch { /* 只影响重启后恢复 */ }
 }
 function loadQueue() {
   let arr = [];
@@ -254,11 +260,15 @@ async function loginWith(b) {
     setAuth('token', '用本地 refresh token 换 access');
     try {
       const t = await b.apiFetch('POST', '/user/token', { token: saved.refreshToken });
+      // status 0 = 页面内 fetch 没回来（通道已死）：别退到账号密码再干等一轮，直接交给 doLogin 杀进程重开
+      if (t.status === 0) throw new Error('refresh 请求无响应（' + (t.error || 'timeout') + '）');
       const at = String(t.json?.accessToken || t.json?.access_token || t.json?.token || '');
       if (at) return applyLogin({ accessToken: at, refreshToken: saved.refreshToken, via: 'refresh' });
       log('system', `refresh token 已失效（HTTP ${t.status}），改用账号密码`);
     } catch (e) {
       log('system', `refresh token 请求失败：${e.message}`);
+      // 通道级故障要往上抛：软重连救不了，doLogin 收到后才会硬重启浏览器进程树
+      if (/无响应|浏览器通道|CDP/.test(e.message)) throw e;
     }
   }
   setAuth('login', '账号密码登录');
@@ -290,7 +300,7 @@ function ensureLogin() {
   return loginPromise;
 }
 
-async function apiFetch(method, urlOrPath, opts = {}) {
+async function apiFetchInner(method, urlOrPath, opts = {}) {
   let lastErr = null;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
@@ -320,6 +330,13 @@ async function apiFetch(method, urlOrPath, opts = {}) {
     }
   }
   throw lastErr || new Error('API 通道不可用');
+}
+
+// 计数包装：空闲自检（见文件末尾每 60s 那次 probe）靠 apiBusy 判断现在有没有请求在飞，
+// 有的话就别去动浏览器通道，免得把正常调用一起打断
+function apiFetch(method, urlOrPath, opts = {}) {
+  apiBusy++;
+  return apiFetchInner(method, urlOrPath, opts).finally(() => { apiBusy--; });
 }
 
 // ---------------------------------------------------------------- 压缩流水线（ITS → compressor）
@@ -534,7 +551,7 @@ function safeName(s) {
   return String(s || '').replace(/[\\/:*?"<>|]/g, '_').replace(/\s+/g, ' ').trim().slice(0, 120) || 'untitled';
 }
 
-async function resolveTask(t) {
+async function resolveTaskInner(t) {
   t.status = 'resolving'; t.error = ''; pushState();
   const v1 = await apiFetch('GET', `/video/${t.id}`);
   if (v1.status !== 200 || !v1.json) throw new Error(`取视频信息失败 HTTP ${v1.status}`);
@@ -575,6 +592,17 @@ async function resolveTask(t) {
   t.taskFile = path.join(TASKDIR, `${t.id}.json`);
   log(t.id, `解析完成 ${t.quality} ${(t.size / 1048576).toFixed(1)}MB -> ${path.basename(t.outFile)}`);
   writeTaskFile(t);
+}
+
+// 单飞：同一任务被两条路径同时解析时（重复入队 / 重排交叠 / 两个面板进程），
+// 会出现「点赞两次 + 解析两次 + 起两个 task.ps1」，后一个撞单实例锁 exit 9 直接失败。
+const resolving = new Map();
+function resolveTask(t) {
+  const old = resolving.get(t.id);
+  if (old) return old;
+  const p = resolveTaskInner(t).finally(() => resolving.delete(t.id));
+  resolving.set(t.id, p);
+  return p;
 }
 
 function writeTaskFile(t) {
@@ -871,6 +899,25 @@ setInterval(() => {
   try { browser.hideTaskbar().catch(() => {}); } catch { /* 忽略 */ }
 }, 120000).unref();
 
+// 空闲自检：隐藏窗口的标签页会自己把页面网络跑死（坑 22）。空转时每 60s 验一次，
+// 发现「JS 秒回但 fetch 全挂」就提前杀掉重开——把用户点「重新登录」时才踩到的
+// 30s+ 干等挪到后台，登录窗口于是变成「点一下几秒就出来」。
+setInterval(async () => {
+  if (stopped || browserRestart || loginPromise || apiBusy > 0) return;
+  for (const t of tasks.values()) if (t.status === 'resolving' || t.status === 'downloading') return;
+  // 登录态是 error（代理抖动/通道死了）：空转时自动补一次，不用你手点「重新登录」。
+  // 90 秒冷却，避免代理一直挂着时每分钟重启一次浏览器。
+  if (auth.phase === 'error' && Date.now() - auth.since > 90000) {
+    log('system', '登录态异常，空闲自动重试登录');
+    ensureLogin().catch(() => {});
+    return;
+  }
+  if (!browser) return;
+  let state = 'ok';
+  try { state = await browser._probe(); } catch { return; }
+  if (state === 'dead') await hardRestartBrowser('空闲自检发现页面网络已死');
+}, 60000).unref();
+
 // ---------------------------------------------------------------- 单实例
 function lockPath(port) { return path.join(STATE, `web_${port}.lock`); }
 async function probe(port) {
@@ -895,12 +942,39 @@ function warmUp() {
 async function main() {
   const other = await probe(PORT);
   if (other) {
-    console.log(`[web] 已有实例在跑 http://${HOST}:${PORT}/ (pid ${other.pid})，本次退出`);
-    if (OPEN_BROWSER) openBrowser(PORT);
-    process.exit(0);
+    // 桌面快捷方式必须永远等于「启动当前代码」：旧实例还在跑就接管——先请它优雅退出（它会自己 killTree
+    // 掉下载进程树），退不掉再强杀。否则隐藏窗口下双击 = 什么都没发生（旧代码继续占着 8811），
+    // 改完的代码自然「不生效」。
+    // 安全前提：进度在 .part 与 state/queue.json 里，新实例的 sweepOrphans() 清掉残留下载进程树后从断点续。
+    console.log(`[web] 检测到已在运行的旧实例 pid=${other.pid}，接管：先请它优雅退出…`);
+    log('system', `启动接管：请求旧面板 pid=${other.pid} 退出`);
+    try { await fetch(`http://${HOST}:${PORT}/api/shutdown`, { method: 'POST', signal: AbortSignal.timeout(2000) }); } catch { /* 已经死了 */ }
+    let gone = false;
+    for (let i = 0; i < 20; i++) {
+      await sleep(250);
+      if (!(await probe(PORT))) { gone = true; break; }
+    }
+    if (!gone) {
+      killTree(other.pid);
+      log('system', `旧面板没自己退，强制回收进程树 pid=${other.pid}`);
+      await sleep(700);
+    }
   }
-  server.on('error', (e) => { console.error('[web] 启动失败:', e.message); process.exit(1); });
-  server.listen(PORT, HOST, () => {
+  // 端口被前一个实例占着时别急着退出：接管后端口释放有几百毫秒延迟，重试几轮
+  let listenTries = 0;
+  server.on('error', (e) => {
+    if (e.code === 'EADDRINUSE' && listenTries < 12) {
+      listenTries++;
+      console.error(`[web] 端口 ${PORT} 仍被占用，重试 ${listenTries}/12…`);
+      setTimeout(() => { try { server.listen(PORT, HOST); } catch { /* 下一轮再说 */ } }, 500);
+      return;
+    }
+    console.error('[web] 启动失败:', e.message);
+    process.exit(1);
+  });
+  // 注意：listen 重试时不能再传一次回调——Node 的 listen 回调不会在重试里重放，
+  // 所以用 once('listening') 挂启动逻辑，保证「重试后才成功」也走同一套初始化
+  const onListen = () => {
     LISTEN_PORT = PORT;
     try { fs.writeFileSync(lockPath(PORT), JSON.stringify({ app: APP_ID, pid: process.pid, port: PORT })); } catch { /* 忽略 */ }
     // 先清上次残留的下载进程树，再决定要不要开始调度
@@ -928,7 +1002,9 @@ async function main() {
     console.log('');
     if (OPEN_BROWSER) openBrowser(PORT);
     if (CFG.warmBrowserOnStart !== false) setTimeout(warmUp, 600);
-  });
+  };
+  server.once('listening', onListen);
+  server.listen(PORT, HOST);
   process.on('exit', () => { try { const l = JSON.parse(fs.readFileSync(lockPath(LISTEN_PORT), 'utf8')); if (l.pid === process.pid) fs.rmSync(lockPath(LISTEN_PORT), { force: true }); } catch { /* 忽略 */ } });
   process.on('SIGINT', () => process.exit(0));
 }
