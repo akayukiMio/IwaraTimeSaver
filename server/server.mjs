@@ -295,7 +295,14 @@ async function doLogin() {
 
 // 单飞：两个任务同时入队时只登录一次，避免抢同一个共享页面
 function ensureLogin() {
-  if (token) return Promise.resolve(token);
+  if (token) {
+    const exp = jwtExpMs(token);
+    // access token 只有 1 小时：到期前 1 分钟主动换；解析不出 exp 时保持旧行为
+    if (!exp || exp > Date.now() + 60000) return Promise.resolve(token);
+    token = null;
+    setAuth('token', 'access token 已过期，重新获取');
+    log('system', 'access token 已过期（>1h），自动用 refresh token 刷新');
+  }
   if (!loginPromise) loginPromise = doLogin().finally(() => { loginPromise = null; });
   return loginPromise;
 }
@@ -307,9 +314,13 @@ async function apiFetchInner(method, urlOrPath, opts = {}) {
       const b = await getBrowser();
       const t = await ensureLogin();
       const r = await b.apiFetch(method, urlOrPath, { ...opts, token: t, timeoutMs: API_FETCH_TIMEOUT_MS });
-      if (r.status === 401 && attempt === 0) {
-        // 令牌被吊销/过期：清掉重登一次（403 多数是 CF 挑战，重登没用）
-        log('system', '令牌被拒（401），重新获取后重试');
+      const bodyText = String(r.text || '') + (r.json ? JSON.stringify(r.json) : '');
+      // 401 = token 失效；POST /video/<id>/like 在 access token 过期时返回的是 403
+      // {"message":"errors.forbidden"}（不是 401），所以也要据此刷新 token 重试一次。
+      const tokenRejected = r.status === 401 || (r.status === 403 && /errors\.forbidden/i.test(bodyText));
+      if (tokenRejected && attempt === 0) {
+        // 令牌被吊销/过期：清掉重登一次（普通 CF 挑战 403 不带 errors.forbidden，不受影响）
+        log('system', `鉴权被拒（${r.status}${r.status === 403 ? ' errors.forbidden' : ''}），刷新 token 后重试`);
         token = null;
         setAuth('token', '令牌被拒，重新获取');
         continue;
@@ -847,6 +858,32 @@ const server = http.createServer(async (req, res) => {
       try { fs.rmSync(STOPFLAG, { force: true }); } catch { /* 忽略 */ }
       setTimeout(schedule, 200);
       return json(res, 200, { retried: n });
+    }
+    if (req.method === 'POST' && p === '/api/relike') {
+      // 补赞：处理 liked === false（之前点赞失败）的任务；先 GET 确认 iwara 上确实未赞再 POST，避免把已赞点掉
+      const b = await readBody(req);
+      const list = [...tasks.values()].filter((t) => t.liked === false && (!b.id || t.id === b.id));
+      let reliked = 0, failed = 0;
+      for (const t of list) {
+        try {
+          const v1 = await apiFetch('GET', `/video/${t.id}`);
+          if (v1.status === 200 && v1.json?.liked === true) {
+            t.liked = true; reliked++;
+            log(t.id, '补赞：已经赞过了，跳过');
+            continue;
+          }
+          const lk = await apiFetch('POST', `/video/${t.id}/like`);
+          const ok = lk.status >= 200 && lk.status < 300;
+          if (ok) { t.liked = true; reliked++; } else failed++;
+          log(t.id, `补赞 ${lk.status} -> ${ok ? '成功' : '失败 ' + String(lk.text).slice(0, 80)}`);
+        } catch (e) {
+          failed++;
+          log(t.id, '补赞异常：' + e.message);
+        }
+        await sleep(800);   // 限速，避免触发 iwara 风控
+      }
+      saveQueue(); pushState();
+      return json(res, 200, { total: list.length, reliked, failed });
     }
     if (req.method === 'POST' && p === '/api/relogin') {
       // 立刻返回 202，进度通过 auth 状态推送；不再让浏览器干等 1-2 分钟
