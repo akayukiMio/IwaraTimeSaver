@@ -415,9 +415,12 @@ async function syncPipeline() {
       const x = byId.get(t.id);
       if (!x) continue;
       const first = Array.isArray(x.result) && x.result[0] ? x.result[0] : null;
+      const firstErr = !!(first && (first.status === 'error' || first.status === 'failed'));
       const paused = !!j.is_paused && x.state === 'running';
+      const rawState = paused ? 'paused' : (x.state === 'running' ? 'compressing' : x.state);
+      // 兼容旧记录：压缩器曾把 result=error 的 job.state 写成 done，不能据此报"压缩成功"
       const next = {
-        state: paused ? 'paused' : (x.state === 'running' ? 'compressing' : x.state),
+        state: rawState === 'done' && firstErr ? 'failed' : rawState,
         position: x.position || 0,
         output: first ? (first.archive_path || first.output_path || '') : '',
         saved: first && first.status === 'done' ? Math.max(0, (first.size || 0) - (first.output_size || 0)) : 0,

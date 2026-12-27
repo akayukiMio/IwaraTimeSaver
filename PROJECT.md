@@ -84,6 +84,8 @@ ITS 每 5s 拉 /api/handoff，任务行显示 待压/压缩中/已归档/失败
 - `iwara-out` 在流程结束后只应剩下“正在下载”或“压缩失败”的文件；
 - 压缩器没开时 ITS 自动用 `video_compressor\web\run_web.py --no-browser` 拉起（不抢浏览器焦点）；
 - 交接幂等键 = 视频 ID，重复投递返回 409，不会压两遍；
+- **成功判定必须看 `result[0].status`**：`x.state === 'done'` 只表示 worker 跑完；`result[0].status` 为 `error`/`failed` 时按失败显示（兼容旧记录，`syncPipeline` 已处理）；
+- 压缩器同一 `job_id` 可以重投：会移除旧的已完成记录并重新处理，用来重试失败任务，不会再产生两条记录；
 - 压缩状态以压缩器队列为唯一真值源，ITS 只负责投递与展示；
 - ITS 重启时会把“已下载但没交付”的任务补投一次。
 
@@ -156,6 +158,7 @@ ITS 每 5s 拉 /api/handoff，任务行显示 待压/压缩中/已归档/失败
 24. **「又要点重新登录、点了半天没反应、那个 Edge 窗口过好久才出来」= 接管了一个页面网络已死的旧实例，且超时被重试翻倍**（实测 2026-12-13）：面板由 `start.vbs` 隐藏启动，Edge 是 `detached` 拉起的，**关面板不杀 Edge**；下次开面板 `Browser.start` 一 ping 通 9333 就 `reused` 接管——而那个实例很可能已经掉进坑 22 的病态（`1+1` 秒回、`fetch` 全挂）。日志指纹固定：`refresh token 请求失败：CDP 超时: Runtime.evaluate` → **70 秒后** → `强制重启浏览器通道` → 4 秒后 `登录完成 via=refresh`（实测 22:32:21→22:33:31→22:33:35）。70 秒的来源：页面内 fetch 有 30s `AbortController` 硬超时，但网络栈卡死时 **abort 也发不出去**，`Runtime.evaluate(awaitPromise)` 只能干等到 `timeoutMs+5000`=35s；紧接着 `evalJs` 的 catch 里**又重试一次**同样的 35s → 正好 2×。**根治**：① `evalJs(..., {retry})`，`apiFetch`/`_probe` 传 `retry:false`，超时即失败；② `_probe()` 改三态 `ok|reconnect|dead`，`dead` 判据是**页面内真发一次 `fetch('https://api.iwara.tv/')`**（2.5s abort、Node 侧 4.5s 兜底），`1+1` 正常但这跳挂死 → `dead`，`apiFetch` 直接抛给 `server.mjs` 的 `hardRestartBrowser`（软重连对死网络无效）；③ `Browser.start` 接管 `reused` 实例后先 `_probe()`，`dead` 就 `killInstance` 再重开一次（`opts._retried` 防递归）；④ `server.mjs` 每 60s 空闲自检 `_probe`，`dead` 提前重启（`apiBusy`/`loginPromise`/有任务在跑时跳过），`auth.phase==='error'` 时 90s 冷却后自动补登录。修完：死通道 4–9 秒判出并重开，用户侧感受从「等 70 秒」变成「点一下几秒就好」。⚠️ 别再把 `_probe()` 的返回值当布尔用（旧调用 `if (await this._probe())` 已全部改掉）。
 25. **「双击桌面快捷方式没反应 / 改完代码不生效」= 旧面板还占着 8811**（实测 2026-12-13 用户提出）：`start.vbs` 是隐藏窗口启动，旧逻辑发现 `probe(PORT)` 有响应就 `process.exit(0)` 静默退出——你看到的现象是「双击了，但页面还是旧行为」，而且因为没窗口，连提示都没有。**根治**：`main()` 改成**接管语义**——检测到旧实例先 `POST /api/shutdown` 请它优雅退出（它会自己 `killTree` 掉下载进程树），最多等 5 秒，退不掉再 `killTree(oldPid)`；随后 `server.on('error')` 对 `EADDRINUSE` 重试 12 次 × 500ms 兜住端口释放延迟。配套：`saveQueue()` 改成**写 `queue.json.tmp` 再 `renameSync` 原子替换**（否则强杀旧面板时正好写到一半，会留下半截 json，`loadQueue` 解析失败 = 整个队列丢失）。**语义**：双击快捷方式 = 启动当前磁盘上的代码，正在跑的任务重新排队并从 `.part` 断点续。验收看日志：`启动接管：请求旧面板 pid=<pid> 退出`。
 26. **桌面图标变成「白纸 + 快捷方式箭头」= `IconLocation` 落在含 `!` 的路径上**（实测 2026-12-13，A/B 对照验证）：项目在 `E:\administrator\1!5!\script`，只要 `.lnk` 的图标路径里带 `!`，shell 就解析不出图标、回落到通用图标；**同一个 `.ico` 复制到 `%TEMP%`（无 `!`）立刻正常**，`imageres.dll,3` 也正常。桌面上一共存 **4 个**这种快捷方式：`ITS`、`fumofumo 视频库`、`超级炎炎舞_bdw`、`超级爆爆回_compress`（全指向 `1!5!` 下面）。⚠️ 其中后两个曾经「看起来是好的」——那是**图标缓存里残留的旧位图**在撑着，一旦清 `iconcache_*.db` 就立刻变白纸（2026-12-13 修 ITS 时就是这么把它们暴露出来的，不是被改坏）。**修法**：`tools\make-icons.ps1`：① 重建两个多尺寸 ico；② 把图标副本装到 `%PUBLIC%\ShortcutIcons\`（路径无特殊字符，文件名 `<父目录>_<原文件名>.ico`）；③ ITS/fumofumo 按**目标路径**匹配重指；④ 其余桌面 `.lnk` 按「图标路径含 `!`」通用扫描重指；⑤ 用 `SHGetFileInfo`（Explorer 同一个 API）自检——通用图标方差 ≈93，真图标 30–68。**别只凭缓存判断图标好坏**：清缓存后再看才是真的。**顺带**：原 `iwaraMachine.ico` 六个内嵌尺寸全部解码成噪声（等于没有图），`lan_video\public\icon.ico` 只有单个 256×256 DIB、缺 48/32/16，两个都已重建为 16/24/32/48/64/128/256，原文件备份为 `*.bak-<时间戳>`。**规矩**：给任何快捷方式设图标，别把图标放在含 `!`/`%`/`$` 的路径下。
+27. **压缩器 `job.state=done` ≠ 压好了；真正的结果看 `result[0].status`**（实测 2026-12-27）：ITS 9 个任务全部很快显示「压缩流程结束（完成）」，但 `iwara-out` 源文件都在、`F:\fumofumo_4` 没有产物；`/api/handoff` 里 `state=done` 而 `result[0].status=error`（`FFmpeg 返回码: 4294967283` = -13 `Permission denied`）。**两层原因**：① 压缩器 `HandoffRunner` 只要 worker 跑完就写 `state=done`，不看逐文件结果；② `video_compressor\web\backend\.venv` 整个目录带 Windows `Mandatory Label\Low`（`icacls` 显示 `(OI)(CI)(NW)`），venv 的 `python.exe` 启动后进程是 Low 完整性 → ffmpeg 写 `F:\fumofumo_4` / `%TEMP%` 被拒；写 E:（`iwara-out`、项目日志）却正常，所以只表现为“到归档目录就权限失败”。**修复**：压缩器已改为 result 有 error/failed 就把 job 标 `failed` 并汇总原因；同一 `job_id` 重投会替换旧记录；`syncPipeline` 连旧记录（state=done + result=error）也按失败显示；环境上执行 `icacls web\backend\.venv /setintegritylevel (OI)(CI)M` 后重启压缩器（进程 Medium，ffmpeg 可写 F:）。9 个任务用原 job_id 重投后全部真压缩成功（产物进 `F:\fumofumo_4`、源已删、ITS 日志「已删源」）。**排查口诀**：ITS 说压缩完成 → 看 `result[0].status`；是 error → 看错误日志里 FFmpeg 的 `Error opening output`；是 `Permission denied` 就先查启动用的 python/目录完整性标签，别只盯 ffmpeg 参数。
 
 ## 7. 常见任务配方
 
@@ -201,6 +204,7 @@ ITS 每 5s 拉 /api/handoff，任务行显示 待压/压缩中/已归档/失败
 - 进度条修复：`pollProgress()` 对 `status === 'done'` 的任务也回读 `total`，CDN 实到写回后进度条到 100%
 - `config.local.json` 的全部字段均已接线；面板日志落盘 `logs\panel.log` 已验证
 - 桌面快捷方式：`start.vbs`（无窗口后台启动）+ `iwaraMachine.ico`（多尺寸标准 ICO）
+- 压缩链路修复（2026-12-27）：9 个 ITS 任务曾被误报「压缩完成」而实际 FFmpeg 写 `F:\fumofumo_4` 权限失败（根因 `.venv` 带 Low 完整性标签 + 压缩器不看 result）；修复后按原 job_id 重投，9 个任务全部真压缩成功、产物在 `F:\fumofumo_4`、源已删、ITS 面板显示已删源
 
 ## 10. 版本管理与对外边界
 
